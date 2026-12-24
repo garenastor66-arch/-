@@ -1,0 +1,6 @@
+{
+  "name": "Madar Studio",
+  "description": "منصة ذكية لبناء واستضافة تطبيقات ومواقع الويب بالذكاء الاصطناعي من تطوير شبكة سيجينال — AI-powered web application builder, IDE, and live hosting platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
