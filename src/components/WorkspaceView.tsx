@@ -12,17 +12,23 @@ import {
   History,
   Image as ImageIcon,
   Loader2,
+  Maximize2,
   MessageSquare,
+  Minimize2,
   Monitor,
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   Send,
   Smartphone,
   Tablet,
+  Terminal,
   Trash2,
   Upload,
   Wrench,
+  X,
+  Zap,
 } from 'lucide-react';
 import type {
   BuildDiagnostic,
@@ -33,7 +39,7 @@ import type {
   ProjectSummary,
   RevisionMeta,
 } from '../types';
-import { apiRequest, downloadProjectZip } from '../api';
+import { apiRequest, downloadProjectZip, streamSsePost } from '../api';
 import { t } from '../i18n';
 import { CodeEditor } from './CodeEditor';
 import { PublishModal } from './PublishModal';
@@ -53,6 +59,13 @@ interface WorkspaceViewProps {
 type SideTab = 'chat' | 'files' | 'assets' | 'history';
 type MobilePane = 'side' | 'code' | 'preview';
 type ViewportSize = 'desktop' | 'tablet' | 'mobile';
+
+interface ConsoleEntry {
+  id: number;
+  level: 'log' | 'warn' | 'error' | 'runtime-error';
+  text: string;
+  time: string;
+}
 
 export function WorkspaceView({
   lang,
@@ -88,12 +101,25 @@ export function WorkspaceView({
   const [mobilePane, setMobilePane] = useState<MobilePane>('preview');
   const [viewport, setViewport] = useState<ViewportSize>('desktop');
   const [showPublish, setShowPublish] = useState(false);
+  const [autoPreview, setAutoPreview] = useState(true);
+  const [fullscreenPreview, setFullscreenPreview] = useState(false);
+  const [lastBuildMs, setLastBuildMs] = useState<number | null>(null);
+
+  // Runtime console state captured from sandboxed preview iframe
+  const [consoleLogs, setConsoleLogs] = useState<ConsoleEntry[]>([]);
+  const [showConsole, setShowConsole] = useState(false);
+  const consoleIdRef = useRef(1);
+
+  // Quick file palette (Cmd/Ctrl + P)
+  const [showQuickOpen, setShowQuickOpen] = useState(false);
+  const [quickQuery, setQuickQuery] = useState('');
 
   const [saving, setSaving] = useState(false);
   const [building, setBuilding] = useState(false);
   const [fixing, setFixing] = useState(false);
   const [chatInput, setChatInput] = useState('');
   const [chatBusy, setChatBusy] = useState(false);
+  const [chatProgress, setChatProgress] = useState<string | null>(null);
   const [newFileName, setNewFileName] = useState('');
   const [addingFile, setAddingFile] = useState(false);
   const [restoringId, setRestoringId] = useState<string | null>(null);
@@ -104,6 +130,7 @@ export function WorkspaceView({
 
   const chatEndRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const liveDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     setFiles(project.files);
@@ -120,13 +147,85 @@ export function WorkspaceView({
     setPages(initialPages);
     setActivePage(initialPages[0] || 'index.html');
     setDiagnostics(initialDiagnostics);
+    setConsoleLogs([]);
     setDirty(false);
     setIframeKey((k) => k + 1);
   }, [project.id]);
 
+  // Listen to safe postMessage logs from sandboxed preview iframe
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const payload = event.data;
+      if (!payload || payload.source !== 'madar-preview') return;
+      const lvl = payload.level as ConsoleEntry['level'];
+      const entry: ConsoleEntry = {
+        id: consoleIdRef.current++,
+        level: ['log', 'warn', 'error', 'runtime-error'].includes(lvl) ? lvl : 'log',
+        text: String(payload.text || '').slice(0, 1000),
+        time: new Date().toLocaleTimeString(lang === 'ar' ? 'ar' : 'en', {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit',
+        }),
+      };
+      setConsoleLogs((prev) => [...prev.slice(-79), entry]);
+      if (lvl === 'runtime-error') {
+        setShowConsole(true);
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [lang]);
+
+  // Global Cmd/Ctrl + P quick file switcher
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'p') {
+        e.preventDefault();
+        setQuickQuery('');
+        setShowQuickOpen((open) => !open);
+      } else if (e.key === 'Escape') {
+        setShowQuickOpen(false);
+        setFullscreenPreview(false);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  // Debounced ephemeral live preview when typing
+  useEffect(() => {
+    if (!autoPreview || !dirty) return;
+    if (liveDebounceRef.current) clearTimeout(liveDebounceRef.current);
+    liveDebounceRef.current = setTimeout(async () => {
+      try {
+        const res = await apiRequest<{
+          previewHtml: string;
+          pages: string[];
+          diagnostics: BuildDiagnostic[];
+          durationMs: number;
+        }>(`/api/projects/${encodeURIComponent(project.id)}/preview-live`, {
+          method: 'POST',
+          body: JSON.stringify({ files, activePage }),
+        });
+        setPreviewHtml(res.previewHtml);
+        setPages(res.pages);
+        setDiagnostics(res.diagnostics);
+        setLastBuildMs(res.durationMs);
+        setConsoleLogs([]);
+        setIframeKey((k) => k + 1);
+      } catch {
+        // Keep last preview on transient error
+      }
+    }, 750);
+    return () => {
+      if (liveDebounceRef.current) clearTimeout(liveDebounceRef.current);
+    };
+  }, [files, autoPreview, dirty, project.id, activePage]);
+
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [chatHistory.length]);
+  }, [chatHistory.length, chatProgress]);
 
   const showToast = (kind: 'ok' | 'error', text: string) => {
     setToast({ kind, text });
@@ -138,6 +237,12 @@ export function WorkspaceView({
     [files]
   );
 
+  const quickFilteredFiles = useMemo(() => {
+    if (!quickQuery.trim()) return sortedFileKeys;
+    const q = quickQuery.toLowerCase();
+    return sortedFileKeys.filter((k) => k.toLowerCase().includes(q));
+  }, [sortedFileKeys, quickQuery]);
+
   const activeErrorLines = useMemo(
     () =>
       diagnostics
@@ -147,6 +252,7 @@ export function WorkspaceView({
   );
 
   const errorCount = diagnostics.filter((d) => d.severity === 'error').length;
+  const runtimeErrors = consoleLogs.filter((c) => c.level === 'runtime-error' || c.level === 'error');
 
   const handleSaveFiles = async (overrideFiles?: Record<string, string>) => {
     const targetFiles = overrideFiles || files;
@@ -169,6 +275,7 @@ export function WorkspaceView({
       setPreviewHtml(res.previewHtml);
       setPages(res.pages);
       setDiagnostics(res.diagnostics);
+      setConsoleLogs([]);
       setIframeKey((k) => k + 1);
       const nextSummary = { ...summary, status: res.status, activeVersion: res.revision.version };
       setSummary(nextSummary);
@@ -197,6 +304,8 @@ export function WorkspaceView({
       setPreviewHtml(res.previewHtml);
       setPages(res.pages);
       setDiagnostics(res.diagnostics);
+      setLastBuildMs(res.build.durationMs);
+      setConsoleLogs([]);
       setIframeKey((k) => k + 1);
       const nextSummary = { ...summary, status: res.status };
       setSummary(nextSummary);
@@ -236,6 +345,7 @@ export function WorkspaceView({
       if (res.pages) setPages(res.pages);
       setPreviewHtml(res.previewHtml);
       setDiagnostics(res.diagnostics);
+      setConsoleLogs([]);
       setIframeKey((k) => k + 1);
       if (res.status) {
         const nextSummary = { ...summary, status: res.status };
@@ -250,34 +360,48 @@ export function WorkspaceView({
     }
   };
 
-  const handleSendChat = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const message = chatInput.trim();
-    if (!message || chatBusy) return;
+  const handleFixRuntimeError = async (errText: string) => {
+    setSideTab('chat');
+    setMobilePane('side');
+    const prompt =
+      lang === 'ar'
+        ? `حدث خطأ وقت التشغيل في المعاينة المباشرة، يرجى إصلاحه بالكامل:\n${errText}`
+        : `Fix this runtime error observed in live preview:\n${errText}`;
+    await submitChatInstruction(prompt);
+  };
+
+  const submitChatInstruction = async (message: string) => {
+    if (!message.trim() || chatBusy) return;
     setChatBusy(true);
-    setChatInput('');
+    setChatProgress(lang === 'ar' ? 'جاري تحليل التعديل المطلوب...' : 'Analyzing request...');
     try {
       if (dirty) {
         await handleSaveFiles();
       }
-      const res = await apiRequest<{
+      const res = await streamSsePost<{
         files: Record<string, string>;
         chatHistory: typeof chatHistory;
         revision: RevisionMeta;
+        build: BuildRecord;
         previewHtml: string;
         pages: string[];
         diagnostics: BuildDiagnostic[];
         status: ProjectSummary['status'];
-      }>(`/api/projects/${encodeURIComponent(project.id)}/chat`, {
-        method: 'POST',
-        body: JSON.stringify({ message, lang }),
-      });
+      }>(
+        `/api/projects/${encodeURIComponent(project.id)}/chat-stream`,
+        { message, lang },
+        (ev) => {
+          if (ev.message) setChatProgress(ev.message);
+        }
+      );
       setFiles(res.files);
       setChatHistory(res.chatHistory);
       setRevisions((prev) => [res.revision, ...prev]);
       setPreviewHtml(res.previewHtml);
       setPages(res.pages);
       setDiagnostics(res.diagnostics);
+      setLastBuildMs(res.build?.durationMs ?? null);
+      setConsoleLogs([]);
       setDirty(false);
       setIframeKey((k) => k + 1);
       if (!res.files[activeFile]) {
@@ -292,7 +416,16 @@ export function WorkspaceView({
       showToast('error', err instanceof Error ? err.message : 'AI edit failed');
     } finally {
       setChatBusy(false);
+      setChatProgress(null);
     }
+  };
+
+  const handleSendChat = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const message = chatInput.trim();
+    if (!message || chatBusy) return;
+    setChatInput('');
+    await submitChatInstruction(message);
   };
 
   const handleCreateFile = async (e: React.FormEvent) => {
@@ -340,6 +473,7 @@ export function WorkspaceView({
       setPreviewHtml(res.previewHtml);
       setPages(res.pages);
       setDiagnostics(res.diagnostics);
+      setConsoleLogs([]);
       setIframeKey((k) => k + 1);
       if (!res.files[activeFile]) setActiveFile(Object.keys(res.files)[0] || '');
       const nextSummary = { ...summary, status: res.status };
@@ -406,6 +540,7 @@ export function WorkspaceView({
         { method: 'POST', body: JSON.stringify({ page }) }
       );
       setPreviewHtml(res.previewHtml);
+      setConsoleLogs([]);
       setIframeKey((k) => k + 1);
     } catch {
       // Keep current preview
@@ -434,7 +569,7 @@ export function WorkspaceView({
       {/* Workspace Action Toolbar */}
       <div className="flex items-center justify-between gap-3 px-4 py-2 border-b border-slate-200 dark:border-[#1E2A4A] bg-white dark:bg-[#0B1122] shrink-0 overflow-x-auto">
         <div className="flex items-center gap-3 min-w-0">
-          <h1 className="text-sm font-semibold text-slate-900 dark:text-white truncate max-w-[180px] sm:max-w-[260px]">
+          <h1 className="text-sm font-semibold text-slate-900 dark:text-white truncate max-w-[160px] sm:max-w-[240px]">
             {summary.name}
           </h1>
           <span className="hidden md:inline text-xs text-slate-400">·</span>
@@ -453,9 +588,41 @@ export function WorkspaceView({
           >
             {dirty ? dict.unsaved : dict.statusLabels[summary.status]}
           </span>
+          {lastBuildMs !== null && (
+            <span className="hidden xl:inline text-[11px] font-mono tabular-nums text-slate-400 whitespace-nowrap">
+              · {lastBuildMs}ms
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => {
+              setQuickQuery('');
+              setShowQuickOpen(true);
+            }}
+            className="h-8 hidden md:inline-flex items-center gap-1.5 px-2.5 rounded-lg border border-slate-300 dark:border-[#243256] text-xs text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#16203B] whitespace-nowrap"
+            title="Ctrl/Cmd + P"
+          >
+            <Search className="w-3.5 h-3.5" />
+            <span className="font-mono text-[11px]">Ctrl+P</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setAutoPreview((a) => !a)}
+            className={`h-8 hidden sm:inline-flex items-center gap-1 px-2.5 rounded-lg border text-xs font-medium transition-colors whitespace-nowrap ${
+              autoPreview
+                ? 'border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-sky-300'
+                : 'border-slate-300 dark:border-[#243256] text-slate-500'
+            }`}
+            title={lang === 'ar' ? 'تحديث المعاينة تلقائياً أثناء الكتابة' : 'Auto-rebuild preview while typing'}
+          >
+            <Zap className="w-3.5 h-3.5" />
+            <span className="hidden xl:inline">{lang === 'ar' ? 'معاينة تلقائية' : 'Live Sync'}</span>
+          </button>
+
           <button
             type="button"
             onClick={() => handleSaveFiles()}
@@ -479,11 +646,10 @@ export function WorkspaceView({
           <button
             type="button"
             onClick={handleDownloadZip}
-            className="h-8 inline-flex items-center gap-1.5 px-3 rounded-lg border border-slate-300 dark:border-[#243256] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#16203B] whitespace-nowrap"
+            className="h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg border border-slate-300 dark:border-[#243256] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#16203B] whitespace-nowrap"
             title={dict.exportZip}
           >
             <Download className="w-3.5 h-3.5" />
-            <span className="hidden lg:inline">{dict.exportZip}</span>
           </button>
 
           {summary.livePath && (
@@ -547,358 +713,374 @@ export function WorkspaceView({
       {/* Main 3-column IDE layout */}
       <div className="flex-1 flex min-h-0 overflow-hidden">
         {/* Sidebar: Chat / Files / Assets / History */}
-        <aside
-          className={`${
-            mobilePane === 'side' ? 'flex' : 'hidden'
-          } lg:flex flex-col w-full lg:w-[320px] xl:w-[340px] shrink-0 border-e border-slate-200 dark:border-[#1E2A4A] bg-white dark:bg-[#0B1122] min-h-0`}
-        >
-          {/* Sidebar tab strip */}
-          <div className="grid grid-cols-4 border-b border-slate-200 dark:border-[#1E2A4A] bg-slate-50 dark:bg-[#090F20]">
-            {([
-              { id: 'chat', icon: MessageSquare, label: lang === 'ar' ? 'مدار' : 'Chat' },
-              { id: 'files', icon: FolderOpen, label: dict.filesTab },
-              { id: 'assets', icon: ImageIcon, label: dict.assetsTab },
-              { id: 'history', icon: History, label: dict.historyTab },
-            ] as const).map((tab) => {
-              const Icon = tab.icon;
-              return (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setSideTab(tab.id)}
-                  className={`flex flex-col items-center justify-center gap-1 py-2 text-[11px] font-medium border-b-2 transition-colors ${
-                    sideTab === tab.id
-                      ? 'border-blue-600 text-blue-600 dark:text-sky-400 bg-white dark:bg-[#0D1426]'
-                      : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
-                  }`}
-                >
-                  <Icon className="w-3.5 h-3.5" />
-                  <span className="truncate max-w-full px-1">{tab.label}</span>
-                </button>
-              );
-            })}
-          </div>
-
-          {/* Sidebar content */}
-          {sideTab === 'chat' && (
-            <div className="flex-1 flex flex-col min-h-0">
-              <div className="flex-1 overflow-y-auto madar-scroll p-3.5 space-y-3">
-                {chatHistory.length === 0 && (
-                  <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                    {lang === 'ar'
-                      ? 'اكتب أي تعديل تريده على المشروع وسيتم تطبيقه مباشرة على الملفات مع تحديث المعاينة.'
-                      : 'Ask for any feature or style change and Madar will update your project files incrementally.'}
-                  </p>
-                )}
-                {chatHistory.map((msg) => (
-                  <div
-                    key={msg.id}
-                    className={`rounded-lg p-3 text-xs leading-relaxed ${
-                      msg.role === 'user'
-                        ? 'bg-blue-600/10 dark:bg-blue-500/15 text-slate-900 dark:text-slate-100 border border-blue-500/20'
-                        : 'bg-slate-100 dark:bg-[#121B33] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-[#1E2A4A]'
+        {!fullscreenPreview && (
+          <aside
+            className={`${
+              mobilePane === 'side' ? 'flex' : 'hidden'
+            } lg:flex flex-col w-full lg:w-[320px] xl:w-[340px] shrink-0 border-e border-slate-200 dark:border-[#1E2A4A] bg-white dark:bg-[#0B1122] min-h-0`}
+          >
+            {/* Sidebar tab strip */}
+            <div className="grid grid-cols-4 border-b border-slate-200 dark:border-[#1E2A4A] bg-slate-50 dark:bg-[#090F20]">
+              {([
+                { id: 'chat', icon: MessageSquare, label: lang === 'ar' ? 'مدار' : 'Chat' },
+                { id: 'files', icon: FolderOpen, label: dict.filesTab },
+                { id: 'assets', icon: ImageIcon, label: dict.assetsTab },
+                { id: 'history', icon: History, label: dict.historyTab },
+              ] as const).map((tab) => {
+                const Icon = tab.icon;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setSideTab(tab.id)}
+                    className={`flex flex-col items-center justify-center gap-1 py-2 text-[11px] font-medium border-b-2 transition-colors ${
+                      sideTab === tab.id
+                        ? 'border-blue-600 text-blue-600 dark:text-sky-400 bg-white dark:bg-[#0D1426]'
+                        : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-800 dark:hover:text-slate-200'
                     }`}
                   >
-                    <p className="whitespace-pre-wrap">{msg.content}</p>
-                    {msg.changedFiles && msg.changedFiles.length > 0 && (
-                      <p className="mt-2 pt-2 border-t border-slate-200/70 dark:border-[#243256] font-mono text-[11px] text-slate-500 dark:text-slate-400 break-all" dir="ltr">
-                        {msg.changedFiles.join(' · ')}
-                      </p>
-                    )}
-                  </div>
-                ))}
-                {chatBusy && (
-                  <div className="flex items-center gap-2 text-xs text-blue-600 dark:text-sky-400 px-1">
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                    <span>{lang === 'ar' ? 'جاري تطبيق التعديل وبناء المعاينة...' : 'Applying changes & rebuilding...'}</span>
-                  </div>
-                )}
-                <div ref={chatEndRef} />
-              </div>
+                    <Icon className="w-3.5 h-3.5" />
+                    <span className="truncate max-w-full px-1">{tab.label}</span>
+                  </button>
+                );
+              })}
+            </div>
 
-              <form onSubmit={handleSendChat} className="p-3 border-t border-slate-200 dark:border-[#1E2A4A] space-y-2">
-                <textarea
-                  value={chatInput}
-                  onChange={(e) => setChatInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
-                      e.preventDefault();
-                      handleSendChat(e);
-                    }
-                  }}
-                  rows={3}
-                  disabled={chatBusy}
-                  placeholder={dict.chatPlaceholder}
-                  className="w-full rounded-lg bg-slate-50 dark:bg-[#090F20] border border-slate-300 dark:border-[#243256] p-2.5 text-xs text-slate-900 dark:text-slate-100 resize-none outline-none focus:border-blue-500"
-                />
-                <div className="flex items-center justify-between gap-2">
-                  {errorCount > 0 ? (
-                    <button
-                      type="button"
-                      onClick={handleAutoFix}
-                      disabled={fixing}
-                      className="h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg bg-rose-600/15 text-rose-700 dark:text-rose-300 border border-rose-500/30 text-[11px] font-medium hover:bg-rose-600/25 whitespace-nowrap"
-                    >
-                      {fixing ? <Loader2 className="w-3 h-3 animate-spin" /> : <Wrench className="w-3 h-3" />}
-                      <span>{dict.autoFix}</span>
-                    </button>
-                  ) : (
-                    <span />
+            {sideTab === 'chat' && (
+              <div className="flex-1 flex flex-col min-h-0">
+                <div className="flex-1 overflow-y-auto madar-scroll p-3.5 space-y-3">
+                  {chatHistory.length === 0 && (
+                    <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                      {lang === 'ar'
+                        ? 'اكتب أي تعديل تريده على المشروع وسيتم تطبيقه مباشرة ببث حي على الملفات مع تحديث المعاينة وإصلاح الأخطاء تلقائياً.'
+                        : 'Ask for any change and Madar streams updates directly to your files with automatic build repair.'}
+                    </p>
                   )}
-                  <button
-                    type="submit"
-                    disabled={chatBusy || !chatInput.trim()}
-                    className="h-8 inline-flex items-center gap-1.5 px-3.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium whitespace-nowrap"
-                  >
-                    <Send className="w-3.5 h-3.5" />
-                    <span>{dict.send}</span>
-                  </button>
-                </div>
-              </form>
-            </div>
-          )}
-
-          {sideTab === 'files' && (
-            <div className="flex-1 flex flex-col min-h-0">
-              <div className="p-2.5 border-b border-slate-200 dark:border-[#1E2A4A] flex items-center justify-between">
-                <span className="text-xs font-medium text-slate-600 dark:text-slate-300 tabular-nums">
-                  {sortedFileKeys.length} {dict.filesLabel}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setAddingFile((s) => !s)}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs text-blue-600 dark:text-sky-400 hover:bg-blue-500/10"
-                >
-                  <FilePlus2 className="w-3.5 h-3.5" />
-                  <span>{dict.newFile}</span>
-                </button>
-              </div>
-              {addingFile && (
-                <form onSubmit={handleCreateFile} className="p-2.5 border-b border-slate-200 dark:border-[#1E2A4A] flex gap-1.5">
-                  <input
-                    type="text"
-                    value={newFileName}
-                    onChange={(e) => setNewFileName(e.target.value)}
-                    placeholder="about.html"
-                    dir="ltr"
-                    className="flex-1 min-w-0 h-8 rounded bg-slate-50 dark:bg-[#090F20] border border-slate-300 dark:border-[#243256] px-2 text-xs font-mono outline-none focus:border-blue-500"
-                    autoFocus
-                  />
-                  <button
-                    type="submit"
-                    className="h-8 px-2.5 rounded bg-blue-600 text-white text-xs font-medium"
-                  >
-                    +
-                  </button>
-                </form>
-              )}
-              <div className="flex-1 overflow-y-auto madar-scroll py-1.5">
-                {sortedFileKeys.map((fileKey) => (
-                  <div
-                    key={fileKey}
-                    className={`group flex items-center justify-between gap-2 px-3 py-1.5 text-xs cursor-pointer transition-colors ${
-                      activeFile === fileKey
-                        ? 'bg-blue-600/12 text-blue-700 dark:text-sky-300 font-medium'
-                        : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#131D36]'
-                    }`}
-                    onClick={() => {
-                      setActiveFile(fileKey);
-                      setMobilePane('code');
-                    }}
-                  >
-                    <div className="flex items-center gap-2 min-w-0" dir="ltr">
-                      <FileCode2 className="w-3.5 h-3.5 shrink-0 opacity-70" />
-                      <span className="font-mono truncate">{fileKey}</span>
-                    </div>
-                    {sortedFileKeys.length > 1 && (
-                      <button
-                        type="button"
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          handleDeleteFile(fileKey);
-                        }}
-                        className="opacity-0 group-hover:opacity-100 p-1 rounded text-slate-400 hover:text-rose-500"
-                        title={dict.deleteFile}
-                      >
-                        <Trash2 className="w-3 h-3" />
-                      </button>
-                    )}
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {sideTab === 'assets' && (
-            <div className="flex-1 flex flex-col min-h-0 p-3 space-y-3">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml,.css,.json,.txt"
-                onChange={handleAssetUpload}
-                className="hidden"
-              />
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                disabled={uploading}
-                className="h-9 w-full inline-flex items-center justify-center gap-2 rounded-lg border border-dashed border-slate-300 dark:border-[#2C3E6B] text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-blue-500 hover:text-blue-600 dark:hover:text-sky-400 transition-colors"
-              >
-                {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
-                <span>{dict.uploadAsset}</span>
-              </button>
-
-              <div className="flex-1 overflow-y-auto madar-scroll space-y-2">
-                {assets.length === 0 ? (
-                  <p className="text-xs text-slate-500 text-center py-6">
-                    {lang === 'ar' ? 'لا توجد أصول مرفوعة بعد.' : 'No uploaded assets yet.'}
-                  </p>
-                ) : (
-                  assets.map((asset) => (
+                  {chatHistory.map((msg) => (
                     <div
-                      key={asset.id}
-                      className="flex items-center gap-2.5 p-2 rounded-lg border border-slate-200 dark:border-[#1E2A4A] bg-slate-50 dark:bg-[#090F20]"
+                      key={msg.id}
+                      className={`rounded-lg p-3 text-xs leading-relaxed ${
+                        msg.role === 'user'
+                          ? 'bg-blue-600/10 dark:bg-blue-500/15 text-slate-900 dark:text-slate-100 border border-blue-500/20'
+                          : 'bg-slate-100 dark:bg-[#121B33] text-slate-800 dark:text-slate-200 border border-slate-200 dark:border-[#1E2A4A]'
+                      }`}
                     >
-                      {asset.mimeType.startsWith('image/') ? (
-                        <img
-                          src={asset.url}
-                          alt={asset.originalName}
-                          className="w-10 h-10 rounded object-cover shrink-0 bg-slate-900"
-                        />
-                      ) : (
-                        <div className="w-10 h-10 rounded flex items-center justify-center bg-slate-200 dark:bg-[#131D36] shrink-0">
-                          <FileCode2 className="w-4 h-4 text-slate-500" />
+                      <p className="whitespace-pre-wrap">{msg.content}</p>
+                      {msg.changedFiles && msg.changedFiles.length > 0 && (
+                        <div className="mt-2 pt-2 border-t border-slate-200/70 dark:border-[#243256] flex flex-wrap gap-x-2.5 gap-y-1 font-mono text-[11px]" dir="ltr">
+                          {msg.changedFiles.map((cf) => (
+                            <button
+                              key={cf}
+                              type="button"
+                              onClick={() => {
+                                if (files[cf] !== undefined) {
+                                  setActiveFile(cf);
+                                  setMobilePane('code');
+                                }
+                              }}
+                              className="text-blue-600 dark:text-sky-400 hover:underline"
+                            >
+                              {cf}
+                            </button>
+                          ))}
                         </div>
                       )}
-                      <div className="flex-1 min-w-0">
-                        <p className="text-xs font-medium truncate text-slate-800 dark:text-slate-200">
-                          {asset.originalName}
-                        </p>
-                        <p className="text-[10px] text-slate-500 font-mono tabular-nums">
-                          {Math.ceil(asset.sizeBytes / 1024)} KB
-                        </p>
-                      </div>
+                    </div>
+                  ))}
+                  {chatBusy && (
+                    <div className="flex items-center gap-2 text-xs text-blue-600 dark:text-sky-400 px-1">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      <span>{chatProgress || (lang === 'ar' ? 'جاري التعديل...' : 'Updating...')}</span>
+                    </div>
+                  )}
+                  <div ref={chatEndRef} />
+                </div>
+
+                <form onSubmit={handleSendChat} className="p-3 border-t border-slate-200 dark:border-[#1E2A4A] space-y-2">
+                  <textarea
+                    value={chatInput}
+                    onChange={(e) => setChatInput(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey) {
+                        e.preventDefault();
+                        handleSendChat(e);
+                      }
+                    }}
+                    rows={3}
+                    disabled={chatBusy}
+                    placeholder={dict.chatPlaceholder}
+                    className="w-full rounded-lg bg-slate-50 dark:bg-[#090F20] border border-slate-300 dark:border-[#243256] p-2.5 text-xs text-slate-900 dark:text-slate-100 resize-none outline-none focus:border-blue-500"
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    {errorCount > 0 ? (
                       <button
                         type="button"
-                        onClick={() => handleCopyPath(asset.id, `assets/${asset.filename}`)}
-                        className="p-1.5 rounded text-slate-500 hover:text-blue-500"
-                        title={dict.copyPath}
+                        onClick={handleAutoFix}
+                        disabled={fixing}
+                        className="h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg bg-rose-600/15 text-rose-700 dark:text-rose-300 border border-rose-500/30 text-[11px] font-medium hover:bg-rose-600/25 whitespace-nowrap"
                       >
-                        {copiedId === asset.id ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                        {fixing ? <Loader2 className="w-3 h-3 animate-spin" /> : <Wrench className="w-3 h-3" />}
+                        <span>{dict.autoFix}</span>
                       </button>
+                    ) : (
+                      <span />
+                    )}
+                    <button
+                      type="submit"
+                      disabled={chatBusy || !chatInput.trim()}
+                      className="h-8 inline-flex items-center gap-1.5 px-3.5 rounded-lg bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white text-xs font-medium whitespace-nowrap"
+                    >
+                      <Send className="w-3.5 h-3.5" />
+                      <span>{dict.send}</span>
+                    </button>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            {sideTab === 'files' && (
+              <div className="flex-1 flex flex-col min-h-0">
+                <div className="p-2.5 border-b border-slate-200 dark:border-[#1E2A4A] flex items-center justify-between">
+                  <span className="text-xs font-medium text-slate-600 dark:text-slate-300 tabular-nums">
+                    {sortedFileKeys.length} {dict.filesLabel}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setAddingFile((s) => !s)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded text-xs text-blue-600 dark:text-sky-400 hover:bg-blue-500/10"
+                  >
+                    <FilePlus2 className="w-3.5 h-3.5" />
+                    <span>{dict.newFile}</span>
+                  </button>
+                </div>
+                {addingFile && (
+                  <form onSubmit={handleCreateFile} className="p-2.5 border-b border-slate-200 dark:border-[#1E2A4A] flex gap-1.5">
+                    <input
+                      type="text"
+                      value={newFileName}
+                      onChange={(e) => setNewFileName(e.target.value)}
+                      placeholder="about.html"
+                      dir="ltr"
+                      className="flex-1 min-w-0 h-8 rounded bg-slate-50 dark:bg-[#090F20] border border-slate-300 dark:border-[#243256] px-2 text-xs font-mono outline-none focus:border-blue-500"
+                      autoFocus
+                    />
+                    <button
+                      type="submit"
+                      className="h-8 px-2.5 rounded bg-blue-600 text-white text-xs font-medium"
+                    >
+                      +
+                    </button>
+                  </form>
+                )}
+                <div className="flex-1 overflow-y-auto madar-scroll py-1.5">
+                  {sortedFileKeys.map((fileKey) => (
+                    <div
+                      key={fileKey}
+                      className={`group flex items-center justify-between gap-2 px-3 py-1.5 text-xs cursor-pointer transition-colors ${
+                        activeFile === fileKey
+                          ? 'bg-blue-600/12 text-blue-700 dark:text-sky-300 font-medium'
+                          : 'text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-[#131D36]'
+                      }`}
+                      onClick={() => {
+                        setActiveFile(fileKey);
+                        setMobilePane('code');
+                      }}
+                    >
+                      <div className="flex items-center gap-2 min-w-0" dir="ltr">
+                        <FileCode2 className="w-3.5 h-3.5 shrink-0 opacity-70" />
+                        <span className="font-mono truncate">{fileKey}</span>
+                      </div>
+                      {sortedFileKeys.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            handleDeleteFile(fileKey);
+                          }}
+                          className="opacity-0 group-hover:opacity-100 p-1 rounded text-slate-400 hover:text-rose-500"
+                          title={dict.deleteFile}
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {sideTab === 'assets' && (
+              <div className="flex-1 flex flex-col min-h-0 p-3 space-y-3">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml,.css,.json,.txt"
+                  onChange={handleAssetUpload}
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  disabled={uploading}
+                  className="h-9 w-full inline-flex items-center justify-center gap-2 rounded-lg border border-dashed border-slate-300 dark:border-[#2C3E6B] text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-blue-500 hover:text-blue-600 dark:hover:text-sky-400 transition-colors"
+                >
+                  {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Upload className="w-3.5 h-3.5" />}
+                  <span>{dict.uploadAsset}</span>
+                </button>
+
+                <div className="flex-1 overflow-y-auto madar-scroll space-y-2">
+                  {assets.length === 0 ? (
+                    <p className="text-xs text-slate-500 text-center py-6">
+                      {lang === 'ar' ? 'لا توجد أصول مرفوعة بعد.' : 'No uploaded assets yet.'}
+                    </p>
+                  ) : (
+                    assets.map((asset) => (
+                      <div
+                        key={asset.id}
+                        className="flex items-center gap-2.5 p-2 rounded-lg border border-slate-200 dark:border-[#1E2A4A] bg-slate-50 dark:bg-[#090F20]"
+                      >
+                        {asset.mimeType.startsWith('image/') ? (
+                          <img
+                            src={asset.url}
+                            alt={asset.originalName}
+                            className="w-10 h-10 rounded object-cover shrink-0 bg-slate-900"
+                          />
+                        ) : (
+                          <div className="w-10 h-10 rounded flex items-center justify-center bg-slate-200 dark:bg-[#131D36] shrink-0">
+                            <FileCode2 className="w-4 h-4 text-slate-500" />
+                          </div>
+                        )}
+                        <div className="flex-1 min-w-0">
+                          <p className="text-xs font-medium truncate text-slate-800 dark:text-slate-200">
+                            {asset.originalName}
+                          </p>
+                          <p className="text-[10px] text-slate-500 font-mono tabular-nums">
+                            {Math.ceil(asset.sizeBytes / 1024)} KB
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleCopyPath(asset.id, `assets/${asset.filename}`)}
+                          className="p-1.5 rounded text-slate-500 hover:text-blue-500"
+                          title={dict.copyPath}
+                        >
+                          {copiedId === asset.id ? <Check className="w-3.5 h-3.5 text-emerald-500" /> : <Copy className="w-3.5 h-3.5" />}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteAsset(asset.id)}
+                          className="p-1.5 rounded text-slate-500 hover:text-rose-500"
+                          title={dict.delete}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+
+            {sideTab === 'history' && (
+              <div className="flex-1 overflow-y-auto madar-scroll divide-y divide-slate-200 dark:divide-[#1E2A4A]">
+                {revisions.length === 0 ? (
+                  <p className="text-xs text-slate-500 text-center p-6">
+                    {lang === 'ar' ? 'لا يوجد سجل تعديلات بعد.' : 'No revisions recorded yet.'}
+                  </p>
+                ) : (
+                  revisions.map((rev) => (
+                    <div key={rev.id} className="p-3 text-xs space-y-1.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
+                          v{rev.version}
+                        </span>
+                        <span className="text-[11px] text-slate-500 tabular-nums">
+                          {new Date(rev.createdAt).toLocaleTimeString(lang === 'ar' ? 'ar' : 'en', {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                          })}
+                        </span>
+                      </div>
+                      <p className="text-slate-600 dark:text-slate-300 leading-snug">{rev.summary}</p>
                       <button
                         type="button"
-                        onClick={() => handleDeleteAsset(asset.id)}
-                        className="p-1.5 rounded text-slate-500 hover:text-rose-500"
-                        title={dict.delete}
+                        disabled={restoringId !== null}
+                        onClick={() => handleRestoreRevision(rev.id)}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 dark:text-sky-400 hover:underline pt-0.5"
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        {restoringId === rev.id ? (
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                        ) : (
+                          <RotateCcw className="w-3 h-3" />
+                        )}
+                        <span>{dict.restore}</span>
                       </button>
                     </div>
                   ))
                 )}
               </div>
-            </div>
-          )}
-
-          {sideTab === 'history' && (
-            <div className="flex-1 overflow-y-auto madar-scroll divide-y divide-slate-200 dark:divide-[#1E2A4A]">
-              {revisions.length === 0 ? (
-                <p className="text-xs text-slate-500 text-center p-6">
-                  {lang === 'ar' ? 'لا يوجد سجل تعديلات بعد.' : 'No revisions recorded yet.'}
-                </p>
-              ) : (
-                revisions.map((rev) => (
-                  <div key={rev.id} className="p-3 text-xs space-y-1.5">
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono font-semibold text-slate-900 dark:text-white tabular-nums">
-                        v{rev.version}
-                      </span>
-                      <span className="text-[11px] text-slate-500 tabular-nums">
-                        {new Date(rev.createdAt).toLocaleTimeString(lang === 'ar' ? 'ar' : 'en', {
-                          hour: '2-digit',
-                          minute: '2-digit',
-                        })}
-                      </span>
-                    </div>
-                    <p className="text-slate-600 dark:text-slate-300 leading-snug">{rev.summary}</p>
-                    <button
-                      type="button"
-                      disabled={restoringId !== null}
-                      onClick={() => handleRestoreRevision(rev.id)}
-                      className="inline-flex items-center gap-1 text-[11px] font-medium text-blue-600 dark:text-sky-400 hover:underline pt-0.5"
-                    >
-                      {restoringId === rev.id ? (
-                        <Loader2 className="w-3 h-3 animate-spin" />
-                      ) : (
-                        <RotateCcw className="w-3 h-3" />
-                      )}
-                      <span>{dict.restore}</span>
-                    </button>
-                  </div>
-                ))
-              )}
-            </div>
-          )}
-        </aside>
+            )}
+          </aside>
+        )}
 
         {/* Center Code Editor + Diagnostics */}
-        <section
-          className={`${
-            mobilePane === 'code' ? 'flex' : 'hidden'
-          } lg:flex flex-col flex-1 min-w-0 min-h-0 border-e border-slate-200 dark:border-[#1E2A4A]`}
-        >
-          <div className="flex-1 min-h-0">
-            <CodeEditor
-              filename={activeFile}
-              value={files[activeFile] ?? ''}
-              onChange={(nextVal) => {
-                setFiles((prev) => ({ ...prev, [activeFile]: nextVal }));
-                setDirty(true);
-              }}
-              onSave={() => handleSaveFiles()}
-              lang={lang}
-              errorLines={activeErrorLines}
-            />
-          </div>
-
-          {/* Collapsible Diagnostics Bar */}
-          {diagnostics.length > 0 && (
-            <div className="border-t border-rose-500/30 bg-rose-50 dark:bg-[#190F17] px-3 py-2 max-h-36 overflow-y-auto madar-scroll">
-              <div className="flex items-center justify-between gap-2 mb-1.5">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-rose-700 dark:text-rose-300">
-                  <AlertTriangle className="w-3.5 h-3.5" />
-                  <span>
-                    {dict.diagnosticsTitle} ({diagnostics.length})
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  onClick={handleAutoFix}
-                  disabled={fixing}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-medium whitespace-nowrap"
-                >
-                  {fixing ? <Loader2 className="w-3 h-3 animate-spin" /> : <Wrench className="w-3 h-3" />}
-                  <span>{fixing ? dict.fixing : dict.autoFix}</span>
-                </button>
-              </div>
-              <div className="space-y-1 font-mono text-[11px] text-rose-800 dark:text-rose-200" dir="ltr">
-                {diagnostics.map((d, i) => (
-                  <button
-                    key={i}
-                    type="button"
-                    onClick={() => files[d.file] !== undefined && setActiveFile(d.file)}
-                    className="block text-left w-full hover:underline"
-                  >
-                    [{d.severity}] {d.file}:{d.line}:{d.column} — {d.message}
-                  </button>
-                ))}
-              </div>
+        {!fullscreenPreview && (
+          <section
+            className={`${
+              mobilePane === 'code' ? 'flex' : 'hidden'
+            } lg:flex flex-col flex-1 min-w-0 min-h-0 border-e border-slate-200 dark:border-[#1E2A4A]`}
+          >
+            <div className="flex-1 min-h-0">
+              <CodeEditor
+                filename={activeFile}
+                value={files[activeFile] ?? ''}
+                onChange={(nextVal) => {
+                  setFiles((prev) => ({ ...prev, [activeFile]: nextVal }));
+                  setDirty(true);
+                }}
+                onSave={() => handleSaveFiles()}
+                lang={lang}
+                errorLines={activeErrorLines}
+              />
             </div>
-          )}
-        </section>
 
-        {/* Live Sandboxed Preview Pane */}
+            {diagnostics.length > 0 && (
+              <div className="border-t border-rose-500/30 bg-rose-50 dark:bg-[#190F17] px-3 py-2 max-h-36 overflow-y-auto madar-scroll">
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <div className="flex items-center gap-1.5 text-xs font-semibold text-rose-700 dark:text-rose-300">
+                    <AlertTriangle className="w-3.5 h-3.5" />
+                    <span>
+                      {dict.diagnosticsTitle} ({diagnostics.length})
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleAutoFix}
+                    disabled={fixing}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-medium whitespace-nowrap"
+                  >
+                    {fixing ? <Loader2 className="w-3 h-3 animate-spin" /> : <Wrench className="w-3 h-3" />}
+                    <span>{fixing ? dict.fixing : dict.autoFix}</span>
+                  </button>
+                </div>
+                <div className="space-y-1 font-mono text-[11px] text-rose-800 dark:text-rose-200" dir="ltr">
+                  {diagnostics.map((d, i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      onClick={() => files[d.file] !== undefined && setActiveFile(d.file)}
+                      className="block text-left w-full hover:underline"
+                    >
+                      [{d.severity}] {d.file}:{d.line}:{d.column} — {d.message}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Live Sandboxed Preview Pane + Runtime Console */}
         <section
           className={`${
             mobilePane === 'preview' ? 'flex' : 'hidden'
@@ -927,6 +1109,22 @@ export function WorkspaceView({
             </div>
 
             <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowConsole((s) => !s)}
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded text-[11px] transition-colors ${
+                  showConsole
+                    ? 'bg-slate-900 dark:bg-[#1F2C52] text-white'
+                    : runtimeErrors.length > 0
+                      ? 'bg-rose-500/15 text-rose-600 dark:text-rose-300'
+                      : 'text-slate-500 hover:bg-slate-200/70 dark:hover:bg-[#192442]'
+                }`}
+                title="Console"
+              >
+                <Terminal className="w-3.5 h-3.5" />
+                {consoleLogs.length > 0 && <span className="font-mono tabular-nums">{consoleLogs.length}</span>}
+              </button>
+
               {([
                 { id: 'desktop', icon: Monitor, title: dict.desktop },
                 { id: 'tablet', icon: Tablet, title: dict.tablet },
@@ -949,6 +1147,16 @@ export function WorkspaceView({
                   </button>
                 );
               })}
+
+              <button
+                type="button"
+                onClick={() => setFullscreenPreview((f) => !f)}
+                title={fullscreenPreview ? 'Exit fullscreen' : 'Fullscreen preview'}
+                className="p-1.5 rounded text-slate-500 hover:bg-slate-200/70 dark:hover:bg-[#192442] hidden lg:inline-flex"
+              >
+                {fullscreenPreview ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+              </button>
+
               <button
                 type="button"
                 onClick={handleManualBuild}
@@ -973,8 +1181,120 @@ export function WorkspaceView({
               />
             </div>
           </div>
+
+          {/* Live Runtime Console Drawer */}
+          {showConsole && (
+            <div className="border-t border-slate-200 dark:border-[#1E2A4A] bg-[#070B18] text-slate-200 h-40 flex flex-col shrink-0">
+              <div className="flex items-center justify-between px-3 py-1.5 border-b border-[#1E2A4A] text-[11px]">
+                <span className="font-mono text-slate-400">
+                  Console ({consoleLogs.length})
+                </span>
+                <div className="flex items-center gap-2">
+                  {runtimeErrors.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => handleFixRuntimeError(runtimeErrors[runtimeErrors.length - 1].text)}
+                      disabled={chatBusy}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-medium"
+                    >
+                      <Wrench className="w-3 h-3" />
+                      <span>{dict.autoFix}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setConsoleLogs([])}
+                    className="text-slate-400 hover:text-white"
+                  >
+                    {lang === 'ar' ? 'مسح' : 'Clear'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowConsole(false)}
+                    className="text-slate-400 hover:text-white"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+              <div className="flex-1 overflow-y-auto madar-scroll px-3 py-2 font-mono text-[11px] space-y-1" dir="ltr">
+                {consoleLogs.length === 0 ? (
+                  <p className="text-slate-500">
+                    {lang === 'ar' ? 'لا توجد رسائل console حالياً.' : 'No console output yet.'}
+                  </p>
+                ) : (
+                  consoleLogs.map((entry) => (
+                    <div
+                      key={entry.id}
+                      className={`flex gap-2 ${
+                        entry.level === 'runtime-error' || entry.level === 'error'
+                          ? 'text-rose-400'
+                          : entry.level === 'warn'
+                            ? 'text-amber-300'
+                            : 'text-slate-300'
+                      }`}
+                    >
+                      <span className="text-slate-600 shrink-0 tabular-nums">{entry.time}</span>
+                      <span className="break-all whitespace-pre-wrap">{entry.text}</span>
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
         </section>
       </div>
+
+      {/* Quick File Switcher (Ctrl/Cmd + P) */}
+      {showQuickOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-start justify-center pt-20 bg-black/50 backdrop-blur-sm p-4"
+          onClick={() => setShowQuickOpen(false)}
+        >
+          <div
+            className="w-full max-w-lg rounded-xl bg-white dark:bg-[#0D1426] border border-slate-200 dark:border-[#1E2A4A] shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-center gap-2 px-4 py-3 border-b border-slate-200 dark:border-[#1E2A4A]">
+              <Search className="w-4 h-4 text-slate-400" />
+              <input
+                type="text"
+                autoFocus
+                dir="ltr"
+                value={quickQuery}
+                onChange={(e) => setQuickQuery(e.target.value)}
+                placeholder={lang === 'ar' ? 'انتقال سريع إلى ملف...' : 'Jump to file...'}
+                className="flex-1 bg-transparent text-sm font-mono text-slate-900 dark:text-white outline-none"
+              />
+              <button type="button" onClick={() => setShowQuickOpen(false)} className="text-slate-400 hover:text-white">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="max-h-72 overflow-y-auto madar-scroll py-1" dir="ltr">
+              {quickFilteredFiles.map((fileKey) => (
+                <button
+                  key={fileKey}
+                  type="button"
+                  onClick={() => {
+                    setActiveFile(fileKey);
+                    setShowQuickOpen(false);
+                    setMobilePane('code');
+                  }}
+                  className={`w-full flex items-center gap-2.5 px-4 py-2 text-xs font-mono text-left hover:bg-blue-600/15 ${
+                    activeFile === fileKey ? 'text-blue-600 dark:text-sky-400 font-semibold' : 'text-slate-700 dark:text-slate-200'
+                  }`}
+                >
+                  <FileCode2 className="w-3.5 h-3.5 shrink-0 opacity-70" />
+                  <span className="truncate">{fileKey}</span>
+                </button>
+              ))}
+              {quickFilteredFiles.length === 0 && (
+                <p className="px-4 py-6 text-xs text-slate-500 text-center">No matching files</p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {showPublish && (
         <PublishModal

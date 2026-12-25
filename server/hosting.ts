@@ -118,7 +118,10 @@ export function serveDeployedSite(
   );
 
   if (ext === '.html' || ext === '.htm') {
+    res.setHeader('Cache-Control', 'no-cache');
     recordVisit(project, `/${cleanPath === 'index.html' ? '' : cleanPath}`, req);
+  } else {
+    res.setHeader('Cache-Control', 'public, max-age=3600');
   }
 
   fs.createReadStream(target).pipe(res);

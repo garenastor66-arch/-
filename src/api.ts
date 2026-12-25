@@ -60,3 +60,86 @@ export async function downloadProjectZip(projectId: string, slug: string): Promi
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
+
+export interface StreamProgressEvent {
+  stage: 'analyzing' | 'streaming' | 'parsing' | 'building' | 'autofixing';
+  charsReceived?: number;
+  message?: string;
+}
+
+export async function streamSsePost<TDone>(
+  url: string,
+  body: unknown,
+  onProgress: (ev: StreamProgressEvent) => void
+): Promise<TDone> {
+  const headers = new Headers({
+    'Content-Type': 'application/json',
+    'X-Requested-With': 'MadarStudio',
+    Accept: 'text/event-stream',
+  });
+  if (inMemoryToken) {
+    headers.set('Authorization', `Bearer ${inMemoryToken}`);
+  }
+
+  const res = await fetch(url, {
+    method: 'POST',
+    headers,
+    credentials: 'include',
+    body: JSON.stringify(body),
+  });
+
+  if (!res.ok || !res.body) {
+    const contentType = res.headers.get('content-type') || '';
+    const errPayload = contentType.includes('application/json') ? await res.json().catch(() => null) : null;
+    throw new Error(errPayload?.error || `Stream request failed (${res.status})`);
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = '';
+  let result: TDone | null = null;
+  let streamError: string | null = null;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    let sepIndex: number;
+    while ((sepIndex = buffer.indexOf('\n\n')) !== -1) {
+      const rawBlock = buffer.slice(0, sepIndex).trim();
+      buffer = buffer.slice(sepIndex + 2);
+      if (!rawBlock) continue;
+
+      let eventName = 'message';
+      const dataLines: string[] = [];
+      for (const line of rawBlock.split('\n')) {
+        if (line.startsWith('event:')) eventName = line.slice(6).trim();
+        else if (line.startsWith('data:')) dataLines.push(line.slice(5).trim());
+      }
+      if (dataLines.length === 0) continue;
+      const jsonText = dataLines.join('\n');
+      try {
+        const parsed = JSON.parse(jsonText);
+        if (eventName === 'progress') {
+          onProgress(parsed as StreamProgressEvent);
+        } else if (eventName === 'done') {
+          result = parsed as TDone;
+        } else if (eventName === 'error') {
+          streamError = parsed?.error || 'Stream failed';
+        }
+      } catch {
+        // Ignore malformed partial chunk
+      }
+    }
+  }
+
+  if (streamError) {
+    throw new Error(streamError);
+  }
+  if (result === null) {
+    throw new Error('Stream ended unexpectedly without completion.');
+  }
+  return result;
+}
+

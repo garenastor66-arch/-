@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Loader2, LogOut, X } from 'lucide-react';
 import type { Lang, UserInfo } from '../types';
 import { apiRequest, setAuthToken } from '../api';
+import { signInWithGoogle, signOutFirebase } from '../firebase';
 import { t } from '../i18n';
 
 interface AuthModalProps {
@@ -41,10 +42,33 @@ export function AuthModal({ lang, user, onClose, onAuthChange }: AuthModalProps)
     }
   };
 
+  const handleGoogleSignIn = async () => {
+    setError(null);
+    setBusy(true);
+    try {
+      const fbUser = await signInWithGoogle();
+      onAuthChange({
+        id: fbUser.uid,
+        name: fbUser.displayName || fbUser.email?.split('@')[0] || 'Google User',
+        email: fbUser.email || '',
+        isGuest: false,
+        createdAt: new Date().toISOString(),
+      });
+      onClose();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Google sign-in failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleLogout = async () => {
     setBusy(true);
     try {
-      await apiRequest('/api/auth/logout', { method: 'POST' });
+      await Promise.allSettled([
+        apiRequest('/api/auth/logout', { method: 'POST' }),
+        signOutFirebase(),
+      ]);
       setAuthToken(null);
       onAuthChange(null);
       onClose();
@@ -90,6 +114,15 @@ export function AuthModal({ lang, user, onClose, onAuthChange }: AuthModalProps)
           </div>
         ) : (
           <>
+            <button
+              type="button"
+              onClick={handleGoogleSignIn}
+              disabled={busy}
+              className="h-10 w-full mb-4 inline-flex items-center justify-center gap-2 rounded-lg border border-slate-300 dark:border-[#243256] bg-white dark:bg-[#121B33] hover:bg-slate-50 dark:hover:bg-[#1A2648] text-slate-900 dark:text-white text-sm font-medium transition-colors"
+            >
+              <span>{lang === 'ar' ? 'المتابعة بحساب Google (Firebase)' : 'Continue with Google (Firebase)'}</span>
+            </button>
+
             {user?.isGuest && (
               <p className="text-xs text-slate-600 dark:text-slate-400 mb-4 leading-relaxed">
                 {lang === 'ar'

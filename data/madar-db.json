@@ -1,0 +1,40 @@
+{
+  "users": [
+    {
+      "id": "usr_9ecf430d2c20",
+      "name": "مطور مدار",
+      "email": "guest-0d2c20@local.madar",
+      "passwordHash": null,
+      "isGuest": true,
+      "createdAt": "2026-12-25T12:01:10.623Z"
+    },
+    {
+      "id": "usr_399aa274fa5b",
+      "name": "مطور مدار",
+      "email": "guest-74fa5b@local.madar",
+      "passwordHash": null,
+      "isGuest": true,
+      "createdAt": "2026-12-25T12:01:17.853Z"
+    }
+  ],
+  "sessions": [
+    {
+      "tokenHash": "afea640a8d2f5676cd0adac6ff2a32765f55345575d8552cb1d511d3ede40f4a",
+      "userId": "usr_9ecf430d2c20",
+      "createdAt": "2026-12-25T12:01:10.624Z",
+      "expiresAt": "2027-01-24T12:01:10.624Z"
+    },
+    {
+      "tokenHash": "706ff4be29919e53f4ee6bb9c6cdf56b4ef7feaff7d9e4d90e05b15af9c65ac0",
+      "userId": "usr_399aa274fa5b",
+      "createdAt": "2026-12-25T12:01:17.853Z",
+      "expiresAt": "2027-01-24T12:01:17.853Z"
+    }
+  ],
+  "projects": [],
+  "revisions": [],
+  "builds": [],
+  "deployments": [],
+  "domains": [],
+  "visits": []
+}

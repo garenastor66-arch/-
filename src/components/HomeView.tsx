@@ -7,6 +7,7 @@ interface HomeViewProps {
   lang: Lang;
   templates: TemplateItem[];
   isGenerating: boolean;
+  genProgress: string | null;
   genError: string | null;
   onGenerate: (prompt: string, stack: ProjectStack) => void;
   onUseTemplate: (templateId: string) => void;
@@ -31,6 +32,7 @@ export function HomeView({
   lang,
   templates,
   isGenerating,
+  genProgress,
   genError,
   onGenerate,
   onUseTemplate,
@@ -128,6 +130,13 @@ export function HomeView({
                   )}
                 </button>
               </div>
+
+              {isGenerating && genProgress && (
+                <div className="mt-3 pt-3 border-t border-slate-200/70 dark:border-[#1E2A4A] flex items-center gap-2 text-xs text-blue-600 dark:text-sky-400">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                  <span>{genProgress}</span>
+                </div>
+              )}
 
               {genError && (
                 <p className="mt-3 text-xs sm:text-sm text-rose-600 dark:text-rose-400">

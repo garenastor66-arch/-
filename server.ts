@@ -453,6 +453,319 @@ async function createServer(): Promise<void> {
     res.json({ projects: list });
   });
 
+  const writeSse = (res: Response, event: string, data: unknown): void => {
+    res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+  };
+
+  // ---------- Streaming AI Project Generation with Self-Healing Auto-Repair ----------
+  app.post('/api/projects/generate-stream', requireAuth, async (req: AuthRequest, res: Response) => {
+    const prompt = String(req.body?.prompt || '').trim();
+    const stack = normalizeStack(req.body?.stack);
+    const lang = req.body?.lang === 'en' ? 'en' : 'ar';
+
+    if (prompt.length < 6) {
+      res.status(400).json({ error: lang === 'ar' ? 'يرجى كتابة وصف واضح للمشروع.' : 'Please describe the project you want to build.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    try {
+      const generated = await generateProjectFromPrompt({
+        prompt,
+        stack,
+        lang,
+        onProgress: (ev) => writeSse(res, 'progress', ev),
+      });
+
+      const db = getDb();
+      const now = new Date().toISOString();
+      const slug = makeUniqueSlug(generated.slug || generated.name);
+
+      const project: ProjectRecord = {
+        id: createId('prj'),
+        ownerId: req.user!.id,
+        name: generated.name.slice(0, 80),
+        slug,
+        description: generated.description.slice(0, 260),
+        stack,
+        status: 'building',
+        activeVersion: 0,
+        publishedVersion: null,
+        lastPublishedAt: null,
+        createdAt: now,
+        updatedAt: now,
+        files: generated.files,
+        assets: [],
+        chatHistory: [
+          {
+            id: createId('msg'),
+            role: 'user',
+            content: prompt,
+            createdAt: now,
+          },
+          {
+            id: createId('msg'),
+            role: 'assistant',
+            content: generated.summary,
+            createdAt: now,
+            changedFiles: Object.keys(generated.files),
+          },
+        ],
+        lastErrorSummary: null,
+      };
+
+      db.projects.push(project);
+      addRevision(project, lang === 'ar' ? 'الإنشاء الأولي بالذكاء الاصطناعي' : 'Initial AI generation', 'initial');
+      syncProjectFilesToDisk(project.id, project.files);
+
+      writeSse(res, 'progress', {
+        stage: 'building',
+        message: lang === 'ar' ? 'تجميع الملفات والتحقق من الأخطاء...' : 'Compiling bundle & checking diagnostics...',
+      });
+
+      let buildRes = await runSandboxedBuild({
+        projectId: project.id,
+        projectName: project.name,
+        stack: project.stack,
+        files: project.files,
+        assets: project.assets,
+      });
+
+      // Self-healing auto-repair pass if first build has errors
+      if (buildRes.status === 'failed' && process.env.GEMINI_API_KEY) {
+        writeSse(res, 'progress', {
+          stage: 'autofixing',
+          message: lang === 'ar' ? 'رصد أخطاء بناء — جاري الإصلاح التلقائي...' : 'Build issues detected — auto-repairing...',
+        });
+        try {
+          const repair = await fixBuildErrorsWithAI({
+            diagnostics: buildRes.diagnostics,
+            files: project.files,
+            stack: project.stack,
+            lang,
+          });
+          for (const [k, v] of Object.entries(repair.updatedFiles)) {
+            const safePath = normalizeSafeRelativePath(k);
+            if (safePath) project.files[safePath] = v;
+          }
+          addRevision(project, lang === 'ar' ? 'إصلاح تلقائي بعد الإنشاء' : 'Auto-repair after generation', 'autofix');
+          syncProjectFilesToDisk(project.id, project.files);
+          buildRes = await runSandboxedBuild({
+            projectId: project.id,
+            projectName: project.name,
+            stack: project.stack,
+            files: project.files,
+            assets: project.assets,
+          });
+        } catch {
+          // Retain original diagnostics if repair fails
+        }
+      }
+
+      const buildRec = addBuildRecord(project, buildRes, 'manual', 'Initial streaming build');
+      project.status = buildRes.status === 'success' ? 'draft' : 'error';
+      project.lastErrorSummary =
+        buildRes.status === 'failed' ? buildRes.diagnostics[0]?.message || 'Build failed' : null;
+      const lastMsg = project.chatHistory[project.chatHistory.length - 1];
+      if (lastMsg) lastMsg.buildStatus = buildRes.status;
+      saveDb();
+
+      writeSse(res, 'done', {
+        project: { ...project, summary: toProjectSummary(project) },
+        build: buildRec,
+        previewHtml: buildRes.previewHtml,
+        pages: buildRes.pages,
+      });
+    } catch (err) {
+      writeSse(res, 'error', { error: getSafeErrorMessage(err) });
+    } finally {
+      res.end();
+    }
+  });
+
+  // ---------- Streaming Incremental Chat Edit ----------
+  app.post('/api/projects/:id/chat-stream', requireAuth, async (req: AuthRequest, res: Response) => {
+    const project = findOwnedProject(req, String(req.params.id));
+    if (!project) {
+      res.status(404).json({ error: 'Project not found.' });
+      return;
+    }
+    const instruction = String(req.body?.message || '').trim();
+    const lang = req.body?.lang === 'en' ? 'en' : 'ar';
+    if (!instruction) {
+      res.status(400).json({ error: 'Message is required.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    try {
+      const result = await editProjectWithChat({
+        instruction,
+        stack: project.stack,
+        files: project.files,
+        chatHistory: project.chatHistory,
+        lang,
+        onProgress: (ev) => writeSse(res, 'progress', ev),
+      });
+
+      const changedFiles: string[] = [];
+      for (const [k, v] of Object.entries(result.updatedFiles)) {
+        const safePath = normalizeSafeRelativePath(k);
+        if (!safePath) continue;
+        project.files[safePath] = v;
+        changedFiles.push(safePath);
+      }
+      for (const delPath of result.deletedFiles) {
+        const safePath = normalizeSafeRelativePath(delPath);
+        if (safePath && Object.prototype.hasOwnProperty.call(project.files, safePath)) {
+          delete project.files[safePath];
+          changedFiles.push(safePath);
+        }
+      }
+
+      const now = new Date().toISOString();
+      project.updatedAt = now;
+      const rev = addRevision(project, instruction.slice(0, 80), 'ai');
+      syncProjectFilesToDisk(project.id, project.files);
+
+      writeSse(res, 'progress', {
+        stage: 'building',
+        message: lang === 'ar' ? 'إعادة بناء المعاينة...' : 'Rebuilding preview...',
+      });
+
+      let buildRes = await runSandboxedBuild({
+        projectId: project.id,
+        projectName: project.name,
+        stack: project.stack,
+        files: project.files,
+        assets: project.assets,
+      });
+
+      if (buildRes.status === 'failed' && process.env.GEMINI_API_KEY) {
+        writeSse(res, 'progress', {
+          stage: 'autofixing',
+          message: lang === 'ar' ? 'إصلاح تلقائي لخطأ البناء...' : 'Auto-fixing build error...',
+        });
+        try {
+          const repair = await fixBuildErrorsWithAI({
+            diagnostics: buildRes.diagnostics,
+            files: project.files,
+            stack: project.stack,
+            lang,
+          });
+          for (const [k, v] of Object.entries(repair.updatedFiles)) {
+            const safePath = normalizeSafeRelativePath(k);
+            if (!safePath) continue;
+            project.files[safePath] = v;
+            if (!changedFiles.includes(safePath)) changedFiles.push(safePath);
+          }
+          syncProjectFilesToDisk(project.id, project.files);
+          buildRes = await runSandboxedBuild({
+            projectId: project.id,
+            projectName: project.name,
+            stack: project.stack,
+            files: project.files,
+            assets: project.assets,
+          });
+        } catch {
+          // Keep diagnostics
+        }
+      }
+
+      const buildRec = addBuildRecord(project, buildRes, 'ai-edit', instruction.slice(0, 80));
+      project.status =
+        buildRes.status === 'failed'
+          ? 'error'
+          : project.publishedVersion !== null
+            ? 'published'
+            : 'draft';
+      project.lastErrorSummary =
+        buildRes.status === 'failed' ? buildRes.diagnostics[0]?.message || 'Build failed' : null;
+
+      project.chatHistory.push(
+        { id: createId('msg'), role: 'user', content: instruction, createdAt: now },
+        {
+          id: createId('msg'),
+          role: 'assistant',
+          content: result.summary,
+          createdAt: new Date().toISOString(),
+          changedFiles,
+          buildStatus: buildRes.status,
+        }
+      );
+      saveDb();
+
+      writeSse(res, 'done', {
+        files: project.files,
+        chatHistory: project.chatHistory,
+        revision: {
+          id: rev.id,
+          version: rev.version,
+          summary: rev.summary,
+          source: rev.source,
+          createdAt: rev.createdAt,
+          fileCount: Object.keys(rev.files).length,
+        },
+        build: buildRec,
+        previewHtml: buildRes.previewHtml,
+        pages: buildRes.pages,
+        diagnostics: buildRes.diagnostics,
+        status: project.status,
+      });
+    } catch (err) {
+      writeSse(res, 'error', { error: getSafeErrorMessage(err) });
+    } finally {
+      res.end();
+    }
+  });
+
+  // ---------- Ephemeral Debounced Live Preview (No revision spam) ----------
+  app.post('/api/projects/:id/preview-live', requireAuth, async (req: AuthRequest, res: Response) => {
+    const project = findOwnedProject(req, String(req.params.id));
+    if (!project) {
+      res.status(404).json({ error: 'Project not found.' });
+      return;
+    }
+    const rawFiles = req.body?.files;
+    if (!rawFiles || typeof rawFiles !== 'object') {
+      res.status(400).json({ error: 'Files map is required.' });
+      return;
+    }
+    const sanitized: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawFiles)) {
+      const safePath = normalizeSafeRelativePath(k);
+      if (safePath && typeof v === 'string') {
+        sanitized[safePath] = v;
+      }
+    }
+    const activePage = typeof req.body?.activePage === 'string' ? req.body.activePage : undefined;
+    const buildRes = await runSandboxedBuild({
+      projectId: project.id,
+      projectName: project.name,
+      stack: project.stack,
+      files: sanitized,
+      assets: project.assets,
+      activePage,
+    });
+    res.json({
+      previewHtml: buildRes.previewHtml,
+      pages: buildRes.pages,
+      diagnostics: buildRes.diagnostics,
+      durationMs: buildRes.durationMs,
+      status: buildRes.status,
+    });
+  });
+
   app.post('/api/projects/generate', requireAuth, async (req: AuthRequest, res: Response) => {
     const prompt = String(req.body?.prompt || '').trim();
     const stack = normalizeStack(req.body?.stack);

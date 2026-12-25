@@ -14,7 +14,8 @@ import type {
   UserInfo,
   ViewMode,
 } from './types';
-import { apiRequest, setAuthToken } from './api';
+import { apiRequest, setAuthToken, streamSsePost } from './api';
+import { syncProjectSummaryToFirestore, testConnection } from './firebase';
 import { t } from './i18n';
 import { BrandMark } from './components/BrandMark';
 import { HomeView } from './components/HomeView';
@@ -46,6 +47,7 @@ export default function App() {
 
   const [openingProject, setOpeningProject] = useState(false);
   const [generating, setGenerating] = useState(false);
+  const [genProgress, setGenProgress] = useState<string | null>(null);
   const [genError, setGenError] = useState<string | null>(null);
 
   const [showAuth, setShowAuth] = useState(false);
@@ -94,8 +96,9 @@ export default function App() {
     }
   }, [ensureSession]);
 
-  // Initial load: meta, templates, auth status
+  // Initial load: meta, templates, auth status, and Firestore connection check
   useEffect(() => {
+    void testConnection();
     (async () => {
       try {
         const [meta, tplRes, me] = await Promise.all([
@@ -151,22 +154,27 @@ export default function App() {
   const handleGenerate = async (prompt: string, stack: ProjectStack) => {
     setGenError(null);
     setGenerating(true);
+    setGenProgress(lang === 'ar' ? 'تحليل الطلب وتهيئة بيئة البناء...' : 'Analyzing request & preparing studio...');
     try {
       await ensureSession();
-      const res = await apiRequest<{
+      const res = await streamSsePost<{
         project: ProjectDetail;
         previewHtml: string;
         pages: string[];
-      }>('/api/projects/generate', {
-        method: 'POST',
-        body: JSON.stringify({ prompt, stack, lang }),
-      });
+      }>(
+        '/api/projects/generate-stream',
+        { prompt, stack, lang },
+        (ev) => {
+          if (ev.message) setGenProgress(ev.message);
+        }
+      );
       await openProjectById(res.project.id);
       loadOverview();
     } catch (err) {
       setGenError(err instanceof Error ? err.message : 'Generation failed');
     } finally {
       setGenerating(false);
+      setGenProgress(null);
     }
   };
 
@@ -247,6 +255,7 @@ export default function App() {
   };
 
   const handleSummaryUpdated = (summary: ProjectSummary) => {
+    void syncProjectSummaryToFirestore(summary).catch(() => {});
     setOverview((prev) =>
       prev
         ? {
@@ -374,6 +383,7 @@ export default function App() {
             lang={lang}
             templates={templates}
             isGenerating={generating}
+            genProgress={genProgress}
             genError={genError}
             onGenerate={handleGenerate}
             onUseTemplate={handleUseTemplate}

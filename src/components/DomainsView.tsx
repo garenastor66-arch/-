@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import type { CustomDomainRecord, Lang, ProjectSummary } from '../types';
 import { apiRequest } from '../api';
+import { FIREBASE_CONSOLE_URLS, FIREBASE_PROJECT_ID } from '../firebase';
 import { t } from '../i18n';
 
 interface DomainsViewProps {
@@ -131,6 +132,47 @@ export function DomainsView({
       <div>
         <h1 className="text-2xl font-bold text-slate-900 dark:text-white">{dict.domainsTitle}</h1>
         <p className="text-sm text-slate-500 dark:text-slate-400 mt-1">{dict.domainsSubtitle}</p>
+      </div>
+
+      {/* Linked Firebase Console Quick Links */}
+      <div className="rounded-xl border border-slate-200 dark:border-[#1E2A4A] bg-white dark:bg-[#0D1426] p-5 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
+        <div className="space-y-1">
+          <p className="text-xs font-medium text-blue-600 dark:text-sky-400">
+            {lang === 'ar' ? 'مشروع Firebase المرتبط' : 'Linked Firebase Project'}
+          </p>
+          <p className="text-sm font-mono font-semibold text-slate-900 dark:text-white" dir="ltr">
+            {FIREBASE_PROJECT_ID}
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-2.5 text-xs">
+          <a
+            href={FIREBASE_CONSOLE_URLS.overview}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="h-9 inline-flex items-center gap-1.5 px-3.5 rounded-lg border border-slate-300 dark:border-[#243256] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#16203B] whitespace-nowrap"
+          >
+            <span>{lang === 'ar' ? 'لوحة المشروع' : 'Overview'}</span>
+            <ExternalLink className="w-3.5 h-3.5" />
+          </a>
+          <a
+            href={FIREBASE_CONSOLE_URLS.authSettings}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="h-9 inline-flex items-center gap-1.5 px-3.5 rounded-lg border border-slate-300 dark:border-[#243256] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#16203B] whitespace-nowrap"
+          >
+            <span>{lang === 'ar' ? 'النطاقات المصرحة (Auth)' : 'Authorized Domains'}</span>
+            <ExternalLink className="w-3.5 h-3.5" />
+          </a>
+          <a
+            href={FIREBASE_CONSOLE_URLS.hosting}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="h-9 inline-flex items-center gap-1.5 px-3.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white font-medium whitespace-nowrap"
+          >
+            <span>{lang === 'ar' ? 'الاستضافة والنطاقات' : 'Hosting & Domains'}</span>
+            <ExternalLink className="w-3.5 h-3.5" />
+          </a>
+        </div>
       </div>
 
       {feedback && (

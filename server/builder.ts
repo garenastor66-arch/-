@@ -1,11 +1,84 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import crypto from 'node:crypto';
 import { createRequire } from 'node:module';
 import * as esbuild from 'esbuild';
 import type { BuildDiagnostic, ProjectAsset, ProjectStack } from './types.ts';
 import { getDeploymentDir, getProjectAssetsDir, resolveInside } from './store.ts';
 
 const require = createRequire(import.meta.url);
+
+// In-memory LRU build cache keyed by SHA-256 of source + assets + activePage
+const BUILD_CACHE_MAX = 60;
+const buildCache = new Map<string, BuildResult>();
+
+const PREVIEW_RUNTIME_BRIDGE = `<script data-madar-bridge="1">
+(function () {
+  function send(level, args) {
+    try {
+      var text = Array.prototype.map.call(args, function (a) {
+        if (a && typeof a === 'object') {
+          if (a.message) return a.message;
+          try { return JSON.stringify(a).slice(0, 400); } catch (e) { return String(a); }
+        }
+        return String(a);
+      }).join(' ');
+      window.parent.postMessage({ source: 'madar-preview', level: level, text: text.slice(0, 1200) }, '*');
+    } catch (e) {}
+  }
+  ['log', 'warn', 'error'].forEach(function (lvl) {
+    var orig = console[lvl];
+    console[lvl] = function () {
+      send(lvl, arguments);
+      return orig.apply(console, arguments);
+    };
+  });
+  window.addEventListener('error', function (ev) {
+    send('runtime-error', [ev.message + (ev.lineno ? ' (line ' + ev.lineno + ')' : '')]);
+  });
+  window.addEventListener('unhandledrejection', function (ev) {
+    send('runtime-error', [ev.reason && ev.reason.message ? ev.reason.message : String(ev.reason)]);
+  });
+})();
+</script>`;
+
+function injectPreviewBridge(html: string): string {
+  if (/<head[^>]*>/i.test(html)) {
+    return html.replace(/<head[^>]*>/i, (m) => `${m}\n${PREVIEW_RUNTIME_BRIDGE}`);
+  }
+  return `${PREVIEW_RUNTIME_BRIDGE}\n${html}`;
+}
+
+function computeBuildHash(params: {
+  projectId: string;
+  projectName: string;
+  stack: ProjectStack;
+  files: Record<string, string>;
+  assets: ProjectAsset[];
+  activePage?: string;
+}): string {
+  const hash = crypto.createHash('sha256');
+  hash.update(params.projectId);
+  hash.update('|');
+  hash.update(params.projectName);
+  hash.update('|');
+  hash.update(params.stack);
+  hash.update('|');
+  hash.update(params.activePage || '');
+  hash.update('|');
+  const sortedKeys = Object.keys(params.files).sort();
+  for (const k of sortedKeys) {
+    hash.update(k);
+    hash.update(':');
+    hash.update(params.files[k]);
+    hash.update(';');
+  }
+  for (const a of params.assets) {
+    hash.update(a.id);
+    hash.update(String(a.sizeBytes));
+  }
+  return hash.digest('hex');
+}
 
 const ALLOWED_BROWSER_PACKAGES = new Set([
   'react',
@@ -221,6 +294,19 @@ export async function runSandboxedBuild(params: {
   activePage?: string;
 }): Promise<BuildResult> {
   const startedAt = Date.now();
+  const cacheKey = computeBuildHash(params);
+  const cached = buildCache.get(cacheKey);
+  if (cached) {
+    // Touch LRU order
+    buildCache.delete(cacheKey);
+    buildCache.set(cacheKey, cached);
+    return {
+      ...cached,
+      durationMs: Math.max(1, Date.now() - startedAt),
+      logs: [`[cache] Instant build hit (${cacheKey.slice(0, 8)})`, ...cached.logs],
+    };
+  }
+
   const logs: string[] = [];
   const diagnostics: BuildDiagnostic[] = [];
   const outputFiles: Record<string, string> = {};
@@ -491,7 +577,7 @@ createRoot(mount).render(React.createElement(RootComponent));`
   const durationMs = Date.now() - startedAt;
   logs.push(`[done] Build completed in ${durationMs}ms · total bundle ${bundleSizeBytes} bytes`);
 
-  return {
+  const finalResult: BuildResult = {
     status: 'success',
     durationMs,
     bundleSizeBytes,
@@ -501,8 +587,16 @@ createRoot(mount).render(React.createElement(RootComponent));`
     entryFile,
     pages,
     outputFiles,
-    previewHtml,
+    previewHtml: injectPreviewBridge(previewHtml),
   };
+
+  if (buildCache.size >= BUILD_CACHE_MAX) {
+    const oldestKey = buildCache.keys().next().value;
+    if (oldestKey) buildCache.delete(oldestKey);
+  }
+  buildCache.set(cacheKey, finalResult);
+
+  return finalResult;
 }
 
 export function writeDeploymentToDisk(
