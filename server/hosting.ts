@@ -12,7 +12,10 @@ import {
 } from './store.ts';
 import type { CustomDomainRecord, ProjectRecord } from './types.ts';
 
-const BASE_DOMAIN = process.env.MADAR_BASE_DOMAIN || 'madarstudio.app';
+const BASE_DOMAIN = (process.env.MADAR_BASE_DOMAIN || 'madarstudio.app')
+  .replace(/^https?:\/\//i, '')
+  .replace(/\/.*$/, '')
+  .trim() || 'madarstudio.app';
 
 const MIME_MAP: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',

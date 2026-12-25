@@ -12,7 +12,8 @@ function getAiClient(): GoogleGenAI {
   });
 }
 
-const MODEL_ID = 'gemini-helium';
+const FAST_MODEL_ID = 'gemini-3.5-flash-lite';
+const FALLBACK_MODEL_ID = 'gemini-helium';
 
 export interface GeneratedProjectPayload {
   name: string;
@@ -46,6 +47,29 @@ function filesArrayToMap(list: Array<{ path: string; content: string }> | undefi
     }
   }
   return map;
+}
+
+function extractAndParseJson<T>(rawText: string): T {
+  const trimmed = rawText.trim();
+  const candidates: string[] = [trimmed];
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  if (fenced && fenced[1]) {
+    candidates.push(fenced[1].trim());
+  }
+  const firstBrace = trimmed.indexOf('{');
+  const lastBrace = trimmed.lastIndexOf('}');
+  if (firstBrace !== -1 && lastBrace > firstBrace) {
+    candidates.push(trimmed.slice(firstBrace, lastBrace + 1));
+  }
+  let lastError: unknown;
+  for (const candidate of candidates) {
+    try {
+      return JSON.parse(candidate) as T;
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error('Invalid JSON returned by AI builder.');
 }
 
 async function withRetry<T>(fn: () => Promise<T>, maxRetries = 2): Promise<T> {
@@ -153,13 +177,106 @@ const EDIT_SCHEMA = {
   required: ['summary', 'updatedFiles', 'deletedFiles'],
 } as const;
 
+async function runJsonInteraction(params: {
+  model: string;
+  input: string;
+  systemInstruction: string;
+  schema: Record<string, unknown>;
+  thinkingLevel: 'minimal' | 'low' | 'medium';
+  onChunk?: (chars: number) => void;
+}): Promise<string> {
+  const ai = getAiClient();
+  if (params.onChunk) {
+    const stream = await ai.interactions.create({
+      model: params.model,
+      input: params.input,
+      system_instruction: params.systemInstruction,
+      generation_config: { thinking_level: params.thinkingLevel },
+      stream: true,
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: params.schema,
+      },
+    });
+    let buffer = '';
+    let lastEmit = 0;
+    for await (const event of stream) {
+      if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
+        buffer += event.delta.text;
+        const now = Date.now();
+        if (now - lastEmit > 160) {
+          lastEmit = now;
+          params.onChunk(buffer.length);
+        }
+      }
+    }
+    return buffer.trim();
+  }
+
+  const interaction = await ai.interactions.create({
+    model: params.model,
+    input: params.input,
+    system_instruction: params.systemInstruction,
+    generation_config: { thinking_level: params.thinkingLevel },
+    store: false,
+    response_format: {
+      type: 'text',
+      mime_type: 'application/json',
+      schema: params.schema,
+    },
+  });
+  return interaction.output_text?.trim() || '';
+}
+
+async function runWithModelFallback(params: {
+  input: string;
+  systemInstruction: string;
+  schema: Record<string, unknown>;
+  fastThinking: 'minimal' | 'low';
+  onChunk?: (chars: number) => void;
+}): Promise<string> {
+  try {
+    return await withRetry(
+      () =>
+        runJsonInteraction({
+          model: FAST_MODEL_ID,
+          input: params.input,
+          systemInstruction: params.systemInstruction,
+          schema: params.schema,
+          thinkingLevel: params.fastThinking,
+          onChunk: params.onChunk,
+        }),
+      1
+    );
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    // Don't retry auth/key errors on another model
+    if (msg.includes('GEMINI_API_KEY') || msg.includes('API_KEY_INVALID') || msg.includes('PERMISSION_DENIED')) {
+      throw err;
+    }
+    return withRetry(
+      () =>
+        runJsonInteraction({
+          model: FALLBACK_MODEL_ID,
+          input: params.input,
+          systemInstruction: params.systemInstruction,
+          schema: params.schema,
+          thinkingLevel: 'low',
+          onChunk: params.onChunk,
+        }),
+      1
+    );
+  }
+}
+
 export async function generateProjectFromPrompt(params: {
   prompt: string;
   stack: ProjectStack;
   lang: 'ar' | 'en';
   onProgress?: StreamProgressCallback;
 }): Promise<GeneratedProjectPayload> {
-  const ai = getAiClient();
   const systemInstruction = buildGenerationSystemPrompt(params.stack, params.lang);
 
   params.onProgress?.({
@@ -167,57 +284,23 @@ export async function generateProjectFromPrompt(params: {
     message: params.lang === 'ar' ? 'تحليل المتطلبات وتصميم هيكل الملفات...' : 'Analyzing requirements & architecting files...',
   });
 
-  const rawText = await withRetry(async () => {
-    if (params.onProgress) {
-      const stream = await ai.interactions.create({
-        model: MODEL_ID,
-        input: `Build this web project:\n\n${params.prompt}\n\nTarget stack: ${params.stack}`,
-        system_instruction: systemInstruction,
-        generation_config: { thinking_level: 'medium' },
-        stream: true,
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: GENERATE_SCHEMA as unknown as Record<string, unknown>,
-        },
-      });
-
-      let buffer = '';
-      let lastEmit = 0;
-      for await (const event of stream) {
-        if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
-          buffer += event.delta.text;
-          const now = Date.now();
-          if (now - lastEmit > 160) {
-            lastEmit = now;
-            params.onProgress({
-              stage: 'streaming',
-              charsReceived: buffer.length,
-              message:
-                params.lang === 'ar'
-                  ? `كتابة الشيفرة المصدرية... (${Math.max(1, Math.round(buffer.length / 1024))} KB)`
-                  : `Writing source files... (${Math.max(1, Math.round(buffer.length / 1024))} KB)`,
-            });
-          }
-        }
-      }
-      return buffer.trim();
-    }
-
-    const interaction = await ai.interactions.create({
-      model: MODEL_ID,
-      input: `Build this web project:\n\n${params.prompt}\n\nTarget stack: ${params.stack}`,
-      system_instruction: systemInstruction,
-      generation_config: { thinking_level: 'medium' },
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: GENERATE_SCHEMA as unknown as Record<string, unknown>,
-      },
-    });
-    return interaction.output_text?.trim() || '';
+  const input = `Build this web project:\n\n${params.prompt}\n\nTarget stack: ${params.stack}`;
+  const rawText = await runWithModelFallback({
+    input,
+    systemInstruction,
+    schema: GENERATE_SCHEMA as unknown as Record<string, unknown>,
+    fastThinking: 'low',
+    onChunk: params.onProgress
+      ? (chars) =>
+          params.onProgress?.({
+            stage: 'streaming',
+            charsReceived: chars,
+            message:
+              params.lang === 'ar'
+                ? `كتابة الشيفرة المصدرية... (${Math.max(1, Math.round(chars / 1024))} KB)`
+                : `Writing source files... (${Math.max(1, Math.round(chars / 1024))} KB)`,
+          })
+      : undefined,
   });
 
   if (!rawText) {
@@ -230,13 +313,13 @@ export async function generateProjectFromPrompt(params: {
     message: params.lang === 'ar' ? 'تجهيز الملفات وبناء المشروع...' : 'Preparing files & compiling bundle...',
   });
 
-  const parsed = JSON.parse(rawText) as {
+  const parsed = extractAndParseJson<{
     name: string;
     slug: string;
     description: string;
     summary: string;
     files: Array<{ path: string; content: string }>;
-  };
+  }>(rawText);
 
   const files = filesArrayToMap(parsed.files);
   if (Object.keys(files).length === 0) {
@@ -260,8 +343,6 @@ export async function editProjectWithChat(params: {
   lang: 'ar' | 'en';
   onProgress?: StreamProgressCallback;
 }): Promise<EditedProjectPayload> {
-  const ai = getAiClient();
-
   const fileContext = Object.entries(params.files)
     .map(([p, c]) => `=== FILE: ${p} ===\n${c.slice(0, 18000)}`)
     .join('\n\n');
@@ -283,68 +364,33 @@ For React projects, ONLY import "react", "react-dom", and "lucide-react".`;
     message: params.lang === 'ar' ? 'تحليل التعديل المطلوب...' : 'Analyzing requested changes...',
   });
 
-  const rawText = await withRetry(async () => {
-    const inputText = `Stack: ${params.stack}\n\nRecent conversation:\n${recentHistory || '(none)'}\n\nCurrent project files:\n${fileContext}\n\nUser modification request:\n${params.instruction}`;
-
-    if (params.onProgress) {
-      const stream = await ai.interactions.create({
-        model: MODEL_ID,
-        input: inputText,
-        system_instruction: systemInstruction,
-        generation_config: { thinking_level: 'low' },
-        stream: true,
-        store: false,
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: EDIT_SCHEMA as unknown as Record<string, unknown>,
-        },
-      });
-      let buffer = '';
-      let lastEmit = 0;
-      for await (const event of stream) {
-        if (event.event_type === 'step.delta' && event.delta.type === 'text' && event.delta.text) {
-          buffer += event.delta.text;
-          const now = Date.now();
-          if (now - lastEmit > 160) {
-            lastEmit = now;
-            params.onProgress({
-              stage: 'streaming',
-              charsReceived: buffer.length,
-              message:
-                params.lang === 'ar'
-                  ? `تحديث الملفات... (${Math.max(1, Math.round(buffer.length / 1024))} KB)`
-                  : `Updating files... (${Math.max(1, Math.round(buffer.length / 1024))} KB)`,
-            });
-          }
-        }
-      }
-      return buffer.trim();
-    }
-
-    const interaction = await ai.interactions.create({
-      model: MODEL_ID,
-      input: inputText,
-      system_instruction: systemInstruction,
-      generation_config: { thinking_level: 'low' },
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: EDIT_SCHEMA as unknown as Record<string, unknown>,
-      },
-    });
-    return interaction.output_text?.trim() || '';
+  const inputText = `Stack: ${params.stack}\n\nRecent conversation:\n${recentHistory || '(none)'}\n\nCurrent project files:\n${fileContext}\n\nUser modification request:\n${params.instruction}`;
+  const rawText = await runWithModelFallback({
+    input: inputText,
+    systemInstruction,
+    schema: EDIT_SCHEMA as unknown as Record<string, unknown>,
+    fastThinking: 'minimal',
+    onChunk: params.onProgress
+      ? (chars) =>
+          params.onProgress?.({
+            stage: 'streaming',
+            charsReceived: chars,
+            message:
+              params.lang === 'ar'
+                ? `تحديث الملفات... (${Math.max(1, Math.round(chars / 1024))} KB)`
+                : `Updating files... (${Math.max(1, Math.round(chars / 1024))} KB)`,
+          })
+      : undefined,
   });
 
   if (!rawText) {
     throw new Error('Empty response received from AI editor.');
   }
-  const parsed = JSON.parse(rawText) as {
+  const parsed = extractAndParseJson<{
     summary: string;
     updatedFiles: Array<{ path: string; content: string }>;
     deletedFiles: string[];
-  };
+  }>(rawText);
 
   return {
     summary: parsed.summary || 'Updated project files.',
@@ -359,8 +405,6 @@ export async function fixBuildErrorsWithAI(params: {
   stack: ProjectStack;
   lang: 'ar' | 'en';
 }): Promise<EditedProjectPayload> {
-  const ai = getAiClient();
-
   const errorList = params.diagnostics
     .map((d) => `- [${d.severity}] ${d.file}:${d.line}:${d.column} — ${d.message}`)
     .join('\n');
@@ -374,28 +418,19 @@ Fix ALL listed build errors, warnings, or runtime exceptions cleanly while prese
 Return complete fixed contents for only the files you modify inside "updatedFiles".
 Write the "summary" in ${params.lang === 'ar' ? 'Arabic' : 'English'}.`;
 
-  const rawText = await withRetry(async () => {
-    const interaction = await ai.interactions.create({
-      model: MODEL_ID,
-      input: `Stack: ${params.stack}\n\nErrors to fix:\n${errorList}\n\nCurrent project files:\n${fileContext}`,
-      system_instruction: systemInstruction,
-      generation_config: { thinking_level: 'low' },
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: EDIT_SCHEMA as unknown as Record<string, unknown>,
-      },
-    });
-    return interaction.output_text?.trim() || '';
+  const rawText = await runWithModelFallback({
+    input: `Stack: ${params.stack}\n\nErrors to fix:\n${errorList}\n\nCurrent project files:\n${fileContext}`,
+    systemInstruction,
+    schema: EDIT_SCHEMA as unknown as Record<string, unknown>,
+    fastThinking: 'low',
   });
 
   if (!rawText) throw new Error('Empty response received from AI auto-fixer.');
-  const parsed = JSON.parse(rawText) as {
+  const parsed = extractAndParseJson<{
     summary: string;
     updatedFiles: Array<{ path: string; content: string }>;
     deletedFiles: string[];
-  };
+  }>(rawText);
   return {
     summary: parsed.summary || 'Fixed build errors.',
     updatedFiles: filesArrayToMap(parsed.updatedFiles),

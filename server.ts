@@ -454,6 +454,7 @@ async function createServer(): Promise<void> {
   });
 
   const writeSse = (res: Response, event: string, data: unknown): void => {
+    if (res.writableEnded || res.destroyed) return;
     res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
   };
 
@@ -473,6 +474,12 @@ async function createServer(): Promise<void> {
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
+
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(': keepalive\n\n');
+      }
+    }, 8000);
 
     try {
       const generated = await generateProjectFromPrompt({
@@ -582,9 +589,11 @@ async function createServer(): Promise<void> {
         pages: buildRes.pages,
       });
     } catch (err) {
+      console.error('generate-stream error:', err);
       writeSse(res, 'error', { error: getSafeErrorMessage(err) });
     } finally {
-      res.end();
+      clearInterval(heartbeat);
+      if (!res.writableEnded) res.end();
     }
   });
 
@@ -607,6 +616,12 @@ async function createServer(): Promise<void> {
     res.setHeader('Connection', 'keep-alive');
     res.setHeader('X-Accel-Buffering', 'no');
     res.flushHeaders?.();
+
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded && !res.destroyed) {
+        res.write(': keepalive\n\n');
+      }
+    }, 8000);
 
     try {
       const result = await editProjectWithChat({
@@ -723,9 +738,11 @@ async function createServer(): Promise<void> {
         status: project.status,
       });
     } catch (err) {
+      console.error('chat-stream error:', err);
       writeSse(res, 'error', { error: getSafeErrorMessage(err) });
     } finally {
-      res.end();
+      clearInterval(heartbeat);
+      if (!res.writableEnded) res.end();
     }
   });
 
