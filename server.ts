@@ -2,6 +2,7 @@ import 'dotenv/config';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import express from 'express';
 import type { Response } from 'express';
 import JSZip from 'jszip';
@@ -35,6 +36,7 @@ import {
 } from './server/hosting.ts';
 import {
   createId,
+  DEPLOYMENTS_DIR,
   getDb,
   getProjectAssetsDir,
   initStorageDirs,
@@ -62,8 +64,7 @@ import type {
 
 const PORT = Number(process.env.PORT || 3000);
 const isProduction = process.env.NODE_ENV === 'production';
-
-initStorageDirs();
+const isVercel = process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
 
 function makeUniqueSlug(preferred: string): string {
   const base = slugify(preferred);
@@ -199,7 +200,8 @@ const ALLOWED_UPLOAD_MIME = new Set([
   'text/css',
 ]);
 
-async function createServer(): Promise<void> {
+export async function createApp(): Promise<express.Express> {
+  initStorageDirs();
   const app = express();
   app.set('trust proxy', 1);
 
@@ -1833,8 +1835,8 @@ async function createServer(): Promise<void> {
     }
     const oldSlug = project.slug;
     if (oldSlug !== newSlug) {
-      const oldDir = resolveInside(path.resolve(process.cwd(), 'data', 'deployments'), oldSlug);
-      const newDir = resolveInside(path.resolve(process.cwd(), 'data', 'deployments'), newSlug);
+      const oldDir = resolveInside(DEPLOYMENTS_DIR, oldSlug);
+      const newDir = resolveInside(DEPLOYMENTS_DIR, newSlug);
       if (oldDir && newDir && fs.existsSync(oldDir) && !fs.existsSync(newDir)) {
         fs.renameSync(oldDir, newDir);
       }
@@ -1962,27 +1964,44 @@ async function createServer(): Promise<void> {
   });
 
   // ---------- Frontend Serving (Vite dev middleware or built dist/) ----------
-  if (!isProduction) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
-    app.use(vite.middlewares);
-  } else {
-    const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distDir, 'index.html'));
-    });
+  if (!isVercel) {
+    if (!isProduction) {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      });
+      app.use(vite.middlewares);
+    } else {
+      const distDir = path.resolve(process.cwd(), 'dist');
+      app.use(express.static(distDir));
+      app.get('*', (_req, res) => {
+        res.sendFile(path.join(distDir, 'index.html'));
+      });
+    }
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Madar Studio server listening on http://localhost:${PORT}`);
-  });
+  return app;
 }
 
-createServer().catch((err) => {
-  console.error('Failed to start Madar Studio server:', err);
-  process.exit(1);
-});
+const isDirectRun = (() => {
+  if (!process.argv[1]) return false;
+  try {
+    return path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+})();
+
+if (!isVercel && isDirectRun) {
+  createApp()
+    .then((app) => {
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`Madar Studio server listening on http://localhost:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start Madar Studio server:', err);
+      process.exit(1);
+    });
+}

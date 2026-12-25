@@ -3,7 +3,10 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import type { DatabaseState } from './types.ts';
 
-export const DATA_ROOT = path.resolve(process.cwd(), 'data');
+const IS_VERCEL = process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV);
+export const DATA_ROOT = IS_VERCEL
+  ? path.join('/tmp', 'madar-data')
+  : path.resolve(process.cwd(), 'data');
 export const DB_PATH = path.join(DATA_ROOT, 'madar-db.json');
 export const PROJECTS_DIR = path.join(DATA_ROOT, 'projects');
 export const DEPLOYMENTS_DIR = path.join(DATA_ROOT, 'deployments');
