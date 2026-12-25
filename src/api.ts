@@ -28,18 +28,24 @@ export async function apiRequest<T>(
   });
 
   const contentType = res.headers.get('content-type') || '';
-  const data = contentType.includes('application/json') ? await res.json() : null;
+  const isJson = contentType.includes('application/json');
+  const data = isJson ? await res.json().catch(() => null) : null;
 
   if (!res.ok) {
     const message =
       (data && typeof data.error === 'string' && data.error) ||
       (res.status === 504 || res.status === 502
         ? 'انتهت مهلة الاتصال بالخادم، يرجى المحاولة مرة أخرى.'
-        : `Request failed (${res.status})`);
+        : res.status === 404 || res.status === 405
+          ? 'الخادم الخلفي (/api) غير متاح على هذا الرابط. افتح رابط المعاينة داخل AI Studio أو شغّل الخادم الخلفي (server.ts).'
+          : `Request failed (${res.status})`);
     const err = new Error(message) as Error & { status?: number; payload?: unknown };
     err.status = res.status;
     err.payload = data;
     throw err;
+  }
+  if (!isJson || data === null) {
+    throw new Error('الخادم الخلفي (/api) غير متصل على هذا الرابط. يرجى استخدام رابط التطبيق داخل AI Studio أو تشغيل خادم Node (server.ts).');
   }
   return data as T;
 }
@@ -98,8 +104,15 @@ export async function streamSsePost<TDone>(
     const fallbackMsg =
       res.status === 504 || res.status === 502
         ? 'انتهت مهلة الاتصال أثناء البناء، يرجى إعادة المحاولة.'
-        : `Request failed (${res.status})`;
+        : res.status === 404 || res.status === 405
+          ? 'الخادم الخلفي (/api) غير متاح على هذا الرابط. افتح رابط التطبيق داخل AI Studio أو شغّل خادم Node (server.ts).'
+          : `Request failed (${res.status})`;
     throw new Error(errPayload?.error || fallbackMsg);
+  }
+
+  const sseContentType = res.headers.get('content-type') || '';
+  if (!sseContentType.includes('text/event-stream')) {
+    throw new Error('الخادم الخلفي (/api) غير متصل على هذا الرابط. يرجى استخدام رابط التطبيق داخل AI Studio أو تشغيل خادم Node (server.ts).');
   }
 
   const reader = res.body.getReader();
